@@ -88,6 +88,11 @@ class PracticeSessionService(
         return null
     }
 
+    fun isActiveSession(
+        userId: Long,
+        practiceLogId: Long,
+    ): Boolean = redisTemplate.hasKey("$SESSION_KEY_PREFIX$userId:$practiceLogId")
+
     /**
      * 사용자의 활성 세션이 있는지 확인합니다.
      *

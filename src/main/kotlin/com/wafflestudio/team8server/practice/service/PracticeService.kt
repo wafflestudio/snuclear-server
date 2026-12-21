@@ -52,7 +52,7 @@ class PracticeService(
     /**
      * 수강신청 연습 세션을 시작합니다.
      * - PracticeLog를 생성하고 Redis에 세션을 저장합니다.
-     * - 이미 활성 세션이 있으면 예외를 발생시킵니다.
+     * - 활성 세션이 있으면 종료하고 교체합니다.
      * - 동시성 제어를 위해 분산 락을 사용합니다.
      */
     @Transactional
@@ -75,7 +75,7 @@ class PracticeService(
             // 2. 이미 활성 세션이 있으면 리더보드 갱신 후 종료
             val existingPracticeLogId = practiceSessionService.getActiveSession(userId)
             if (existingPracticeLogId != null) {
-                // 기존 세션의 리더보드 갱신
+                lockActiveSession(userId, existingPracticeLogId)
                 leaderboardService.updateByPracticeEnd(userId, existingPracticeLogId)
                 leaderboardService.updateWeeklyByPracticeEnd(userId, existingPracticeLogId)
                 // 기존 세션 종료
@@ -127,6 +127,8 @@ class PracticeService(
             practiceSessionService.getActiveSession(userId)
                 ?: throw NoActiveSessionException()
 
+        lockActiveSession(userId, practiceLogId)
+
         // 2. 해당 세션의 시도 횟수 조회
         val totalAttempts = practiceDetailRepository.countByPracticeLogId(practiceLogId)
 
@@ -149,58 +151,29 @@ class PracticeService(
         )
     }
 
+    // MySQL의 첫 일반 조회 전에 잠가야 대기 중 커밋된 시도도 보인다.
+    private fun lockActiveSession(
+        userId: Long,
+        practiceLogId: Long,
+    ): PracticeLog {
+        val log = practiceLogRepository.findForUpdateById(practiceLogId) ?: throw NoActiveSessionException()
+        if (log.user.id != userId || !practiceSessionService.isActiveSession(userId, practiceLogId)) {
+            throw NoActiveSessionException()
+        }
+        return log
+    }
+
     @Transactional
     fun attemptPractice(
         userId: Long,
         request: PracticeAttemptRequest,
     ): PracticeAttemptResponse {
-        // 1. 활성 세션 확인
+        val currentTimeMs = timeProvider.currentTimeMillis()
         val practiceLogId =
             practiceSessionService.getActiveSession(userId)
                 ?: throw NoActiveSessionException("수강신청 기간이 아닙니다(연습 세션이 존재하지 않습니다)")
+        val practiceLog = lockActiveSession(userId, practiceLogId)
 
-        // 2. 세션 시작 시간 조회
-        val startTimeMs =
-            practiceSessionService.getStartTime(userId)
-                ?: throw ResourceNotFoundException("세션 시작 시간을 찾을 수 없습니다")
-
-        // 3. 세션별 offset 조회
-        val startToTargetOffsetMs =
-            practiceSessionService.getStartToTargetOffsetMs(userId)
-                ?: throw ResourceNotFoundException("세션 offset 정보를 찾을 수 없습니다")
-
-        // 4. 서버 시간 기반 사용자 지연 시간 계산
-        val currentTimeMs = timeProvider.currentTimeMillis()
-        val userLatencyMs = (currentTimeMs - startTimeMs - startToTargetOffsetMs).toInt()
-
-        // 5. PracticeLog 조회 (기존 세션 사용)
-        val practiceLog =
-            practiceLogRepository.findByIdOrNull(practiceLogId)
-                ?: throw ResourceNotFoundException("연습 세션을 찾을 수 없습니다")
-
-        // 6. Early Click 처리 (targetTime 기준 0ms 이하)
-        if (userLatencyMs <= 0) {
-            return handleEarlyClick(
-                userLatencyMs = userLatencyMs,
-                practiceLog = practiceLog,
-            )
-        }
-
-        // 7. Course 존재 여부 검증
-        val course =
-            courseRepository.findByIdOrNull(request.courseId)
-                ?: throw ResourceNotFoundException("강의를 찾을 수 없습니다 (ID: ${request.courseId})")
-
-        // 7-1. PreEnroll에서 totalCompetitors(cartCount) 조회
-        val preEnroll =
-            preEnrollRepository.findByUserIdAndCourseId(userId, request.courseId)
-                ?: throw ResourceNotFoundException("장바구니에 해당 강의가 없습니다")
-        val totalCompetitors = preEnroll.cartCount
-
-        // 7-2. 수강신청 기간 타입에 따른 유효 정원(capacity) 계산
-        val capacity = course.getEffectiveQuota(enrollmentPeriodProperties.type)
-
-        // 8. 중복 시도 체크 (log_id, course_id)
         val existingDetail = practiceDetailRepository.findByPracticeLogIdAndCourseId(practiceLogId, request.courseId)
         if (existingDetail != null) {
             // 이미 시도한 과목
@@ -213,11 +186,45 @@ class PracticeService(
             return PracticeAttemptResponse(
                 isSuccess = existingDetail.isSuccess,
                 message = message,
-                userLatencyMs = userLatencyMs,
+                userLatencyMs = existingDetail.reactionTime,
             )
         }
 
-        // 9. 시간 중복 검증 (이미 성공한 강의들과 비교)
+        // 세션 시작 시간 조회
+        val startTimeMs =
+            practiceSessionService.getStartTime(userId)
+                ?: throw ResourceNotFoundException("세션 시작 시간을 찾을 수 없습니다")
+
+        // 세션별 offset 조회
+        val startToTargetOffsetMs =
+            practiceSessionService.getStartToTargetOffsetMs(userId)
+                ?: throw ResourceNotFoundException("세션 offset 정보를 찾을 수 없습니다")
+
+        val userLatencyMs = (currentTimeMs - startTimeMs - startToTargetOffsetMs).toInt()
+
+        // Early Click 처리 (targetTime 기준 0ms 이하)
+        if (userLatencyMs <= 0) {
+            return handleEarlyClick(
+                userLatencyMs = userLatencyMs,
+                practiceLog = practiceLog,
+            )
+        }
+
+        // Course 존재 여부 검증
+        val course =
+            courseRepository.findByIdOrNull(request.courseId)
+                ?: throw ResourceNotFoundException("강의를 찾을 수 없습니다 (ID: ${request.courseId})")
+
+        // PreEnroll에서 totalCompetitors(cartCount) 조회
+        val preEnroll =
+            preEnrollRepository.findByUserIdAndCourseId(userId, request.courseId)
+                ?: throw ResourceNotFoundException("장바구니에 해당 강의가 없습니다")
+        val totalCompetitors = preEnroll.cartCount
+
+        // 수강신청 기간 타입에 따른 유효 정원(capacity) 계산
+        val capacity = course.getEffectiveQuota(enrollmentPeriodProperties.type)
+
+        // 시간 중복 검증 (이미 성공한 강의들과 비교)
         val enrolledCourses =
             practiceDetailRepository
                 .findByPracticeLogIdOrderByReactionTimeAsc(practiceLogId)
@@ -240,16 +247,16 @@ class PracticeService(
             }
         }
 
-        // 10. 백분위(Percentile) 계산 (DB 기반)
+        // 백분위(Percentile) 계산 (DB 기반)
         val percentile = reactionTimePercentileService.calculatePercentile(userLatencyMs)
 
-        // 11. 등수(Rank) 산출
+        // 등수(Rank) 산출
         val rank = reactionTimePercentileService.calculateRank(percentile, totalCompetitors)
 
-        // 12. 성공 여부 판정
+        // 성공 여부 판정
         val isSuccess = reactionTimePercentileService.isSuccessful(rank, capacity)
 
-        // 13. PracticeDetail 저장 (통계 정보 포함, Course 정보 복사)
+        // PracticeDetail 저장 (통계 정보 포함, Course 정보 복사)
         val practiceDetail =
             PracticeDetail(
                 practiceLog = practiceLog,
@@ -265,7 +272,7 @@ class PracticeService(
             )
         practiceDetailRepository.save(practiceDetail)
 
-        // 16. 응답 반환 (간소화)
+        // 응답 반환 (간소화)
         val message =
             if (isSuccess) {
                 "수강신청에 성공했습니다"
