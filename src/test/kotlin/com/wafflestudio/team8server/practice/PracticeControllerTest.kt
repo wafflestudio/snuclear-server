@@ -662,6 +662,7 @@ class PracticeControllerTest
                 .andExpect(status().isOk)
                 .andExpect(jsonPath("$.isSuccess").value(true))
                 .andExpect(jsonPath("$.message").value("이미 수강신청된 강의입니다"))
+                .andExpect(jsonPath("$.userLatencyMs").value(50))
 
             // 세션 종료 후 totalAttempts가 1인지 확인
             mockMvc
@@ -741,6 +742,7 @@ class PracticeControllerTest
                 .andExpect(status().isOk)
                 .andExpect(jsonPath("$.isSuccess").value(false))
                 .andExpect(jsonPath("$.message").value("정원이 초과되었습니다(이미 시도한 강의입니다)"))
+                .andExpect(jsonPath("$.userLatencyMs").value(5000))
 
             // 세션 종료 후 totalAttempts가 1인지 확인
             mockMvc

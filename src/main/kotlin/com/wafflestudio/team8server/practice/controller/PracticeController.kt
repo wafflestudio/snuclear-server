@@ -41,7 +41,7 @@ class PracticeController(
             """
             수강신청 연습 세션을 시작합니다.
             PracticeLog를 생성하고 Redis에 세션 정보를 저장합니다(5분 TTL).
-            이미 진행 중인 세션이 있으면 409 에러가 반환됩니다.
+            기존 세션의 신청 처리가 끝나면 해당 세션을 종료하고 새 세션을 시작합니다. 다른 시작 요청이 처리 중이면 409를 반환합니다.
 
             **시작 시간 옵션:**
             - TIME_08_29_00: 08:29:00 시작 (수강신청 오픈 1분 전)
@@ -138,7 +138,7 @@ class PracticeController(
             ),
             ApiResponse(
                 responseCode = "409",
-                description = "이미 진행 중인 세션 존재",
+                description = "세션 시작 요청 처리 중",
                 content = [
                     Content(
                         schema = Schema(implementation = ErrorResponse::class),
@@ -152,7 +152,7 @@ class PracticeController(
                                       "timestamp": "2026-01-15T12:00:00",
                                       "status": 409,
                                       "error": "Conflict",
-                                      "message": "이미 진행 중인 연습 세션이 있습니다",
+                                      "message": "이미 세션 시작 처리 중입니다",
                                       "errorCode": "ACTIVE_SESSION_EXISTS",
                                       "validationErrors": null
                                     }
@@ -312,20 +312,13 @@ class PracticeController(
             - 연습 종료 시간: 연습 시작 시간 + 5분
 
             **처리 흐름:**
-            1. 활성 세션 확인: Redis에 활성 세션이 있는지 확인
-            2. 사용자 지연 시간 계산: 서버에서 (현재 시간 - 세션 시작 시간 - 2분) 자동 계산
-            3. Early Click 처리: targetTime(08:30:00) 이전 클릭 시
-               - 실패 응답 반환 (message: "수강신청 기간이 아닙니다")
-               - 1초 이내 Early Click만 PracticeLog에 earlyClickDiff 기록
-               - 1초 초과 Early Click은 응답만 반환 (DB 기록 안 함)
-            4. Course 조회: 강의가 존재하는지 확인
-            5. PreEnroll 조회: 장바구니에서 totalCompetitors(cartCount) 조회
-            6. 유효 정원 계산: 수강신청 기간에 따른 effectiveQuota 계산
-            7. 중복 시도 체크: 같은 세션에서 같은 강의를 이미 시도했는지 확인
-            8. 로그정규분포 기반 백분위 계산: CDF를 사용하여 사용자 지연 시간의 백분위 계산
-            9. 등수 산출: percentile × totalCompetitors
-            10. 성공 여부 판정: rank <= capacity
-            11. PracticeDetail 저장: 시도 결과와 통계 정보를 DB에 저장
+            1. 연습 서비스 진입 시각을 기록하고 활성 세션을 확인합니다.
+            2. 같은 세션의 신청, 종료, 교체는 세션 행 잠금을 획득한 순서대로 처리합니다.
+               대기 중 세션이 종료되거나 교체되면 400, DB 잠금 시간 초과 시 503을 반환합니다.
+            3. 같은 강의의 판정이 저장돼 있으면 최초 성공 여부와 반응시간을 반환합니다.
+            4. 진입 시각에서 세션 시작 시각과 오픈까지의 오프셋을 빼서 반응시간을 계산합니다.
+               반응시간이 0ms 이하면 신청을 거절하고, 1초 이내의 조기 클릭만 세션에 기록합니다.
+            5. 장바구니와 시간표 충돌을 확인하고 반응시간 백분위, 경쟁자 수, 유효 정원으로 판정해 저장합니다.
 
             **Request 파라미터:**
             - courseId: 수강신청할 강의 ID

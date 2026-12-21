@@ -133,9 +133,8 @@ class LeaderboardService(
         practiceLogId: Long,
     ) {
         val practiceLog =
-            practiceLogRepository.findById(practiceLogId).orElseThrow {
-                ResourceNotFoundException("연습 기록을 찾을 수 없습니다.")
-            }
+            practiceLogRepository.findForUpdateById(practiceLogId)
+                ?: throw ResourceNotFoundException("연습 기록을 찾을 수 없습니다.")
 
         val ownerId =
             practiceLog.user.id
@@ -213,9 +212,8 @@ class LeaderboardService(
         practiceLogId: Long,
     ) {
         val practiceLog =
-            practiceLogRepository.findById(practiceLogId).orElseThrow {
-                ResourceNotFoundException("연습 기록을 찾을 수 없습니다.")
-            }
+            practiceLogRepository.findForUpdateById(practiceLogId)
+                ?: throw ResourceNotFoundException("연습 기록을 찾을 수 없습니다.")
 
         val ownerId =
             practiceLog.user.id

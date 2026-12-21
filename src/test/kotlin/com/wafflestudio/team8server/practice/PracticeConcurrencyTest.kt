@@ -6,11 +6,13 @@ import com.wafflestudio.team8server.common.time.MockTimeProvider
 import com.wafflestudio.team8server.course.model.Course
 import com.wafflestudio.team8server.course.model.Semester
 import com.wafflestudio.team8server.course.repository.CourseRepository
+import com.wafflestudio.team8server.leaderboard.repository.LeaderboardRecordRepository
 import com.wafflestudio.team8server.practice.repository.PracticeDetailRepository
 import com.wafflestudio.team8server.practice.repository.PracticeLogRepository
 import com.wafflestudio.team8server.practice.service.PracticeSessionService
 import com.wafflestudio.team8server.preenroll.dto.PreEnrollAddRequest
 import com.wafflestudio.team8server.preenroll.dto.PreEnrollUpdateCartCountRequest
+import com.wafflestudio.team8server.preenroll.model.PreEnroll
 import com.wafflestudio.team8server.preenroll.repository.PreEnrollRepository
 import com.wafflestudio.team8server.user.dto.SignupRequest
 import com.wafflestudio.team8server.user.repository.LocalCredentialRepository
@@ -19,6 +21,8 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.context.TestConfiguration
@@ -26,16 +30,20 @@ import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Import
 import org.springframework.context.annotation.Primary
 import org.springframework.http.MediaType
+import org.springframework.mock.web.MockHttpServletResponse
 import org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.RequestBuilder
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.test.web.servlet.setup.MockMvcBuilders
 import org.springframework.web.context.WebApplicationContext
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 @TestConfiguration
@@ -54,6 +62,7 @@ class PracticeConcurrencyTest
         private val webApplicationContext: WebApplicationContext,
         private val userRepository: UserRepository,
         private val localCredentialRepository: LocalCredentialRepository,
+        private val leaderboardRecordRepository: LeaderboardRecordRepository,
         private val practiceLogRepository: PracticeLogRepository,
         private val practiceDetailRepository: PracticeDetailRepository,
         private val courseRepository: CourseRepository,
@@ -91,6 +100,7 @@ class PracticeConcurrencyTest
                         lectureNumber = "001",
                         courseTitle = "테스트 강의",
                         quota = 100,
+                        placeAndTime = """{"time":"월(10:00~11:50)"}""",
                         instructor = "테스트 교수",
                     ),
                 )
@@ -134,6 +144,103 @@ class PracticeConcurrencyTest
                     .contentType(MediaType.APPLICATION_JSON)
                     .content(objectMapper.writeValueAsString(PreEnrollUpdateCartCountRequest(cartCount = cartCount))),
             )
+        }
+
+        private fun startSession(token: String) {
+            addToCart(token, savedCourse, 100)
+            mockMvc
+                .perform(post("/api/practice/start").header("Authorization", "Bearer $token"))
+                .andExpect(status().isCreated)
+            mockTimeProvider.setTime(1000030050L)
+        }
+
+        private fun attempt(
+            token: String,
+            course: Course = savedCourse,
+        ) = post("/api/practice/attempt")
+            .header("Authorization", "Bearer $token")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("""{"courseId":${course.id}}""")
+
+        private fun race(vararg requests: RequestBuilder): List<MockHttpServletResponse> {
+            val barrier = CyclicBarrier(requests.size)
+            return Executors.newFixedThreadPool(requests.size).use { executor ->
+                requests
+                    .map { request ->
+                        executor.submit<MockHttpServletResponse> {
+                            barrier.await(5, TimeUnit.SECONDS)
+                            mockMvc.perform(request).andReturn().response
+                        }
+                    }.map { it.get(10, TimeUnit.SECONDS) }
+            }
+        }
+
+        @Test
+        fun `concurrent retries return one stored result`() {
+            val token = signupAndGetToken("retry@example.com")
+            startSession(token)
+            val responses = race(attempt(token), attempt(token), attempt(token))
+            assertEquals(1L, practiceDetailRepository.count())
+            for (response in responses) {
+                assertEquals(200, response.status)
+                val body = objectMapper.readTree(response.contentAsString)
+                assertEquals(true, body["isSuccess"].asBoolean())
+                assertEquals(50, body["userLatencyMs"].asInt())
+            }
+        }
+
+        @Test
+        fun `overlapping courses cannot both succeed`() {
+            val token = signupAndGetToken("overlap@example.com")
+            startSession(token)
+            val other =
+                courseRepository.save(
+                    Course(
+                        year = 2025,
+                        semester = Semester.SPRING,
+                        courseNumber = "TEST002",
+                        lectureNumber = "001",
+                        courseTitle = "시간 중복 강의",
+                        quota = 100,
+                        placeAndTime = """{"time":"월(11:00~12:50)"}""",
+                    ),
+                )
+            // 장바구니에 담은 뒤 강의 시간이 변경된 상황
+            preEnrollRepository.save(PreEnroll(userRepository.findAll().single(), other, 100))
+
+            val responses = race(attempt(token), attempt(token, other))
+            assertEquals(listOf(200, 200), responses.map { it.status })
+            assertEquals(1, responses.count { objectMapper.readTree(it.contentAsString)["isSuccess"].asBoolean() })
+            assertEquals(true, practiceDetailRepository.findAll().single().isSuccess)
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = ["start", "end"])
+        fun `session change includes committed attempt or rejects stale attempt`(action: String) {
+            val token = signupAndGetToken("change@example.com")
+            startSession(token)
+            val userId = userRepository.findAll().single().id!!
+            val oldId = practiceSessionService.getActiveSession(userId)!!
+            val (attempt, change) =
+                race(attempt(token), post("/api/practice/$action").header("Authorization", "Bearer $token"))
+
+            assertEquals(if (action == "start") 201 else 200, change.status)
+            val count = practiceDetailRepository.countByPracticeLogId(oldId)
+            assertEquals(if (count == 1L) 50 else null, leaderboardRecordRepository.findByUserId(userId)?.bestFirstReactionTime)
+            if (action == "end") {
+                assertEquals(count, objectMapper.readTree(change.contentAsString)["totalAttempts"].asLong())
+            }
+            if (attempt.status == 200) {
+                val body = objectMapper.readTree(attempt.contentAsString)
+                assertEquals(count == 1L, body["isSuccess"].asBoolean())
+                if (count == 0L) {
+                    assertEquals("start", action)
+                    assertEquals(-30000, body["userLatencyMs"].asInt())
+                }
+            } else {
+                assertEquals(400, attempt.status)
+                assertEquals(0L, count)
+            }
         }
 
         @Test
